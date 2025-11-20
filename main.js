@@ -157,6 +157,73 @@ let cameras = [
 
 let camera = cameras[0];
 
+
+// add 1120
+// ★追加: 自動切り替え機能のための変数
+const splatURLs = [
+    "https://huggingface.co/datasets/stpete2/splat/resolve/main/fountain_photo.splat",
+    "https://huggingface.co/datasets/stpete2/splat/resolve/main/bike_photo.splat"
+];
+
+let currentSplatIndex = 0;
+let autoSwitchEnabled = true;
+let switchInterval = 10000; // 10秒
+let lastSwitchTime = Date.now();
+let splatDataCache = [];
+
+// ★追加: グローバルスコープで定義
+let globalWorker = null;
+let globalRowLength = 3 * 4 + 3 * 4 + 4 + 4;
+
+
+// add 1120
+// ★追加: Splat切り替え関数
+async function loadSplatFile(url) {
+    const req = await fetch(url, {
+        mode: "cors",
+        credentials: "omit",
+    });
+    console.log(req);
+    if (req.status != 200)
+        throw new Error(req.status + " Unable to load " + req.url);
+
+    const arrayBuffer = await req.arrayBuffer();
+    return new Uint8Array(arrayBuffer);
+}
+
+
+// add 1120
+async function switchToNextSplat(worker, rowLength) {
+    currentSplatIndex = (currentSplatIndex + 1) % splatURLs.length;
+    lastSwitchTime = Date.now();
+
+    console.log(`Switching to splat ${currentSplatIndex + 1}/${splatURLs.length}`);
+
+    // キャッシュ確認
+    if (splatDataCache[currentSplatIndex]) {
+        console.log("Using cached data");
+        const cachedData = splatDataCache[currentSplatIndex];
+        worker.postMessage({
+            buffer: cachedData.buffer,
+            vertexCount: Math.floor(cachedData.length / rowLength),
+        });
+        return cachedData;
+    }
+
+    // 新規ロード
+    console.log("Loading new data from:", splatURLs[currentSplatIndex]);
+    const splatData = await loadSplatFile(splatURLs[currentSplatIndex]);
+    splatDataCache[currentSplatIndex] = splatData;
+
+    worker.postMessage({
+        buffer: splatData.buffer,
+        vertexCount: Math.floor(splatData.length / rowLength),
+    });
+
+    return splatData;
+}
+
+
 function getProjectionMatrix(fx, fy, width, height) {
     const znear = 0.2;
     const zfar = 200;
@@ -736,22 +803,25 @@ let defaultViewMatrix = [
     0.03, 6.55, 1,
 ];
 let viewMatrix = defaultViewMatrix;
+
 async function main() {
     let carousel = true;
     const params = new URLSearchParams(location.search);
+
     try {
         viewMatrix = JSON.parse(decodeURIComponent(location.hash.slice(1)));
         carousel = false;
-    } catch (err) {}
+    } catch (err) { }
+
+    // ★変更: 最初のURLを使用
     const url = new URL(
-        // "nike.splat",
-        // location.href,
-        params.get("url") || "train.splat",
-        "https://huggingface.co/cakewalk/splat-data/resolve/main/",
+        params.get("url") || splatURLs[0],
+        location.origin
     );
+
     const req = await fetch(url, {
-        mode: "cors", // no-cors, *cors, same-origin
-        credentials: "omit", // include, *same-origin, omit
+        mode: "cors",
+        credentials: "omit",
     });
     console.log(req);
     if (req.status != 200)
@@ -772,6 +842,11 @@ async function main() {
             }),
         ),
     );
+
+    // ★追加: グローバル変数に保存
+    globalWorker = worker;
+    globalRowLength = rowLength;
+
 
     const canvas = document.getElementById("canvas");
     const fps = document.getElementById("fps");
@@ -920,8 +995,8 @@ async function main() {
     let activeKeys = [];
     let currentCameraIndex = 0;
 
+
     window.addEventListener("keydown", (e) => {
-        // if (document.activeElement != document.body) return;
         carousel = false;
         if (!activeKeys.includes(e.code)) activeKeys.push(e.code);
         if (/\d/.test(e.key)) {
@@ -939,6 +1014,7 @@ async function main() {
             viewMatrix = getViewMatrix(cameras[currentCameraIndex]);
         }
         camid.innerText = "cam  " + currentCameraIndex;
+
         if (e.code == "KeyV") {
             location.hash =
                 "#" +
@@ -946,11 +1022,64 @@ async function main() {
                     viewMatrix.map((k) => Math.round(k * 100) / 100),
                 );
             camid.innerText = "";
-        } else if (e.code === "KeyP") {
+        }
+        else if (e.code === "KeyC") {
+            const roundedMatrix = viewMatrix.map((k) => Math.round(k * 100) / 100);
+            const matrixString = JSON.stringify(roundedMatrix);
+
+            navigator.clipboard.writeText(matrixString).then(() => {
+                console.log("Camera position copied to clipboard!");
+                console.log("View Matrix:", matrixString);
+
+                const url = window.location.origin + window.location.pathname +
+                    "?url=" + new URLSearchParams(window.location.search).get("url") +
+                    "#" + encodeURIComponent(matrixString);
+                console.log("Full URL:", url);
+
+                showCameraInfo(roundedMatrix, url);
+            }).catch(err => {
+                console.error("Failed to copy:", err);
+                alert("View Matrix: " + matrixString);
+            });
+        }
+        else if (e.code === "KeyR") {
+            const infoDiv = document.getElementById("cameraInfo");
+            if (infoDiv) {
+                infoDiv.style.display = "none";
+            }
+        }
+        else if (e.code === "KeyP") {
             carousel = true;
             camid.innerText = "";
         }
+        // ★修正: globalWorkerとglobalRowLengthを使用
+        else if (e.code === "KeyT") {
+            if (globalWorker) {
+                console.log("Manual switch triggered");
+                switchToNextSplat(globalWorker, globalRowLength).then(() => {
+                    camid.innerText = `Splat ${currentSplatIndex + 1}/${splatURLs.length}`;
+                    setTimeout(() => { camid.innerText = ""; }, 2000);
+                }).catch(err => {
+                    console.error("Switch error:", err);
+                });
+            }
+        }
+        // ★修正: 自動切り替えトグル
+        else if (e.code === "KeyG") {
+            autoSwitchEnabled = !autoSwitchEnabled;
+            if (autoSwitchEnabled) {
+                lastSwitchTime = Date.now();
+                console.log("Auto-switch enabled");
+            } else {
+                console.log("Auto-switch disabled");
+            }
+            camid.innerText = `Auto Switch: ${autoSwitchEnabled ? 'ON' : 'OFF'}`;
+            setTimeout(() => {
+                if (isNaN(currentCameraIndex)) camid.innerText = "";
+            }, 2000);
+        }
     });
+
     window.addEventListener("keyup", (e) => {
         activeKeys = activeKeys.filter((k) => k !== e.code);
     });
@@ -1179,6 +1308,7 @@ async function main() {
 
     let leftGamepadTrigger, rightGamepadTrigger;
 
+
     const frame = (now) => {
         let inv = invert4(viewMatrix);
         let shiftKey =
@@ -1355,6 +1485,17 @@ async function main() {
         const currentFps = 1000 / (now - lastFrame) || 0;
         avgFps = avgFps * 0.9 + currentFps * 0.1;
 
+        // ★修正: 自動切り替えチェック
+        if (autoSwitchEnabled && globalWorker) {
+            const elapsed = Date.now() - lastSwitchTime;
+            if (elapsed >= switchInterval) {
+                console.log("Auto-switch triggered");
+                switchToNextSplat(globalWorker, globalRowLength).catch(err => {
+                    console.error("Auto-switch error:", err);
+                });
+            }
+        }
+        
         if (vertexCount > 0) {
             document.getElementById("spinner").style.display = "none";
             gl.uniformMatrix4fv(u_view, false, actualViewMatrix);
@@ -1378,6 +1519,7 @@ async function main() {
         lastFrame = now;
         requestAnimationFrame(frame);
     };
+
 
     frame();
 
@@ -1467,7 +1609,6 @@ async function main() {
     }
     if (!stopLoading) {
         if (isPly(splatData)) {
-            // ply file magic header means it should be handled differently
             worker.postMessage({ ply: splatData.buffer, save: false });
         } else {
             worker.postMessage({
@@ -1475,8 +1616,11 @@ async function main() {
                 vertexCount: Math.floor(bytesRead / rowLength),
             });
         }
+        // ★追加: 初回データをキャッシュ
+        splatDataCache[0] = splatData;
     }
 }
+
 
 main().catch((err) => {
     document.getElementById("spinner").style.display = "none";
